@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "context-engine"
+version = "0.1.0"
+description = "Local repository context for AI coding agents"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "markdown-it-py>=3",
+    "mcp>=1,<2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+context-engine = "context_engine.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--ignore=tests/fixtures"
