@@ -1,0 +1,9 @@
+# Add this block to ~/.codex/config.toml (or a trusted project .codex/config.toml).
+# Replace both absolute paths with your checkout and target repository.
+[mcp_servers.context-engine]
+command = "/absolute/path/to/Context-Forge/.venv/bin/context-engine"
+args = ["serve", "--repo", "/absolute/path/to/target-repo"]
+
+# Before the CLI `serve` command is wired up, invoke the module directly:
+# command = "/absolute/path/to/Context-Forge/.venv/bin/python"
+# args = ["-m", "context_engine.server", "--repo", "/absolute/path/to/target-repo"]
