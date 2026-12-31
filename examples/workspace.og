@@ -1,0 +1,82 @@
+::meta
+generator: context-engine
+nodes: 9
+::end
+
+::index
+README.md#sample-upload-client | concept | all | 1.00 | sample,upload,client,readme
+docs/idempotency.md#upload-request-safety | concept | all | 1.00 | upload,request,safety,idempotency
+docs/idempotency.md#idempotency-key | concept | all | 1.00 | idempotency,key
+docs/retries.md#upload-retry-policy | concept | all | 1.00 | upload,retry,policy,retries
+docs/retries.md#retryable-responses | concept | all | 1.00 | retryable,responses,retries
+src/uploads/__init__.py | concept | all | 1.00 | uploads,__init__
+src/uploads/client.py | concept | all | 1.00 | uploads,client
+src/uploads/http.py | concept | all | 1.00 | uploads,http
+tests/test_uploads.py | concept | all | 1.00 | tests,test_uploads
+::end
+
+::node[id=README.md#sample-upload-client type=concept kind=markdown path="README.md" lines=1-6 source_hash=be618c67721467087af9d54ce1b2ef7d4ecd2317964124e4abb1afb7cef43117 title="Sample upload client"]
+::summary
+The [upload client](src/uploads/client.py) uses the [HTTP helper](src/uploads/http.py) to send one request. See the [retry policy](docs/retries.md) for the planned behavior. Run `python -m pytest` from this directory to exercise the curren…
+::end
+::edges
+->[:link] src/uploads/client.py
+->[:link] src/uploads/http.py
+->[:link] docs/retries.md
+::end
+::end
+
+::node[id=docs/idempotency.md#upload-request-safety type=concept kind=markdown path="docs/idempotency.md" lines=1-1 source_hash=e02dc8be7e639453565e41489bd05c071b209a9f9003b299526439beed985be3 title="Upload request safety"]
+::end
+
+::node[id=docs/idempotency.md#idempotency-key type=concept kind=markdown path="docs/idempotency.md" lines=3-6 source_hash=e02dc8be7e639453565e41489bd05c071b209a9f9003b299526439beed985be3 title="Idempotency key"]
+::summary
+An upload is a non-idempotent POST. Retry it only when the caller supplied an idempotency key, and reuse that same key for every attempt.
+::end
+::end
+
+::node[id=docs/retries.md#upload-retry-policy type=concept kind=markdown path="docs/retries.md" lines=1-3 source_hash=d7dfb0a664b92c667b6a150fdd009cd3995a89c30694f9192aec9a55389363a4 title="Upload retry policy"]
+::summary
+Use at most three attempts, including the initial upload.
+::end
+::end
+
+::node[id=docs/retries.md#retryable-responses type=concept kind=markdown path="docs/retries.md" lines=5-9 source_hash=d7dfb0a664b92c667b6a150fdd009cd3995a89c30694f9192aec9a55389363a4 title="Retryable responses"]
+::summary
+Retry only HTTP 429, 502, 503, and 504. Return other responses immediately. Required prerequisite: [Idempotency key](idempotency.md#idempotency-key).
+::end
+::edges
+->[:requires] docs/retries.md#upload-retry-policy
+->[:requires] docs/idempotency.md#idempotency-key
+::end
+::end
+
+::node[id=src/uploads/__init__.py type=concept kind=python path="src/uploads/__init__.py" lines=1-1 source_hash=0bed5bb8a209094b28d54c6738a1c0d4cafea8cde0aaadbc5e8d394a792cb36c title="uploads"]
+::summary
+Sample upload client.
+::end
+::end
+
+::node[id=src/uploads/client.py type=concept kind=python path="src/uploads/client.py" lines=1-7 source_hash=8eeb546d8c5dfe05967d2b71edec7298801951b8cfeeff5e298c51bc5e83b78c title="uploads.client"]
+::summary
+Defines upload.
+::end
+::edges
+->[:import] src/uploads/http.py
+::end
+::end
+
+::node[id=src/uploads/http.py type=concept kind=python path="src/uploads/http.py" lines=1-7 source_hash=4115c84e57122a7f1769ecc5bad0643bafc4b4985967eb82ad12d19929ee46cf title="uploads.http"]
+::summary
+Defines post.
+::end
+::end
+
+::node[id=tests/test_uploads.py type=concept kind=python path="tests/test_uploads.py" lines=1-10 source_hash=0dc1ff0ca5b6637e4999e66811ce90787f7fbde1c35dcd175d439b94c6ecd0a7 title="tests.test_uploads"]
+::summary
+Defines test_upload_forwards_body_and_key.
+::end
+::edges
+->[:import] src/uploads/client.py
+::end
+::end
