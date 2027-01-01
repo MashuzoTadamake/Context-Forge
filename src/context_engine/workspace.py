@@ -2,11 +2,12 @@
 
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from html import escape
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from textwrap import shorten
+from typing import Literal, TypedDict
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -46,6 +47,12 @@ _TEST_COMMAND = re.compile(
     r"(?: [\w./:=,-]+)*",
     re.ASCII,
 )
+_CONTEXT_BUDGET = 500
+_WORKSPACE_OWNER = "context-engine"
+_MANIFEST_SCHEMA_VERSION = 1
+# Bump when a generator change invalidates artifacts made from the same inputs.
+_WORKSPACE_GENERATOR_VERSION = "0.1.0"
+_ARTIFACT_NAMES = ("context.md", "folder-plan.md", "workspace.og")
 
 
 @dataclass(frozen=True)
@@ -211,7 +218,7 @@ def render_context(
     files: Sequence[FileRecord],
     *,
     conventions: Sequence[str] = (),
-    budget: int = 500,
+    budget: int = _CONTEXT_BUDGET,
 ) -> str:
     """Return a grounded Markdown map within an estimated token budget."""
     if budget <= 0:
@@ -408,6 +415,127 @@ def plan_workspace(files: Sequence[FileRecord]) -> str:
         lines.extend(sorted(affected) or ["  - No resolved imports or Markdown links found."])
     lines.extend(("", "Reference impact is based on resolved imports and Markdown links in the inventory."))
     return "\n".join(lines) + "\n"
+
+
+class _ManifestSource(TypedDict):
+    kind: Literal["markdown", "python"]
+    sha256: str
+
+
+class _ManifestSettings(TypedDict):
+    conventions: list[str]
+    context_budget: int
+
+
+class _ManifestArtifact(TypedDict):
+    sha256: str | None
+
+
+class WorkspaceManifest(TypedDict):
+    owner: str
+    schema_version: int
+    generator_version: str
+    sources: dict[str, _ManifestSource]
+    settings: _ManifestSettings
+    artifacts: dict[str, _ManifestArtifact]
+
+
+@dataclass(frozen=True)
+class ManifestChanges:
+    added: tuple[str, ...]
+    modified: tuple[str, ...]
+    deleted: tuple[str, ...]
+    unchanged: tuple[str, ...]
+    context_needs_regeneration: bool
+
+
+def build_manifest(
+    files: Sequence[FileRecord],
+    *,
+    conventions: Sequence[str] = (),
+    budget: int = _CONTEXT_BUDGET,
+    artifacts: Mapping[str, str] | None = None,
+) -> WorkspaceManifest:
+    """Build JSON-ready metadata without reading or writing any files.
+
+    Artifact keys are workspace-relative names. Hashes describe the UTF-8
+    payloads supplied by the caller, or are unknown before rendering. The
+    manifest does not hash itself.
+    """
+    sources: dict[str, _ManifestSource] = {}
+    for record in sorted(files, key=lambda record: record.path.as_posix()):
+        path = record.path
+        name = path.as_posix()
+        if (
+            not path.parts
+            or path.is_absolute()
+            or PureWindowsPath(path).drive
+            or ".." in path.parts
+            or "\\" in name
+            or any(ord(char) < 32 for char in name)
+        ):
+            raise ValueError(f"manifest source must be repository-relative: {name!r}")
+        if name in sources:
+            raise ValueError(f"duplicate manifest source: {name!r}")
+        if not re.fullmatch(r"[0-9a-f]{64}", record.source_hash):
+            raise ValueError(f"invalid SHA-256 hash for manifest source: {name!r}")
+        sources[name] = {"kind": record.kind, "sha256": record.source_hash}
+
+    payloads = artifacts if artifacts is not None else {}
+    unknown_artifacts = payloads.keys() - _ARTIFACT_NAMES
+    if unknown_artifacts:
+        raise ValueError(f"unknown workspace artifacts: {', '.join(sorted(unknown_artifacts))}")
+
+    return {
+        "owner": _WORKSPACE_OWNER,
+        "schema_version": _MANIFEST_SCHEMA_VERSION,
+        "generator_version": _WORKSPACE_GENERATOR_VERSION,
+        "sources": sources,
+        "settings": {"conventions": list(conventions), "context_budget": budget},
+        "artifacts": {
+            name: {
+                "sha256": hash_bytes(payloads[name].encode("utf-8")) if name in payloads else None
+            }
+            for name in _ARTIFACT_NAMES
+        },
+    }
+
+
+def compare_manifests(
+    previous: WorkspaceManifest | None, current: WorkspaceManifest
+) -> ManifestChanges:
+    """Compare generation inputs before rendering; None means a first build."""
+    if current["owner"] != _WORKSPACE_OWNER or (
+        previous is not None and previous["owner"] != _WORKSPACE_OWNER
+    ):
+        raise ValueError("cannot compare manifests owned by another tool")
+
+    old_sources = previous["sources"] if previous is not None else {}
+    new_sources = current["sources"]
+    added = tuple(sorted(new_sources.keys() - old_sources.keys()))
+    deleted = tuple(sorted(old_sources.keys() - new_sources.keys()))
+    modified = []
+    unchanged = []
+    for path in sorted(old_sources.keys() & new_sources.keys()):
+        if old_sources[path] == new_sources[path]:
+            unchanged.append(path)
+        else:
+            modified.append(path)
+
+    context_needs_regeneration = (
+        previous is None
+        or bool(added or modified or deleted)
+        or previous["schema_version"] != current["schema_version"]
+        or previous["generator_version"] != current["generator_version"]
+        or previous["settings"] != current["settings"]
+    )
+    return ManifestChanges(
+        added=added,
+        modified=tuple(modified),
+        deleted=deleted,
+        unchanged=tuple(unchanged),
+        context_needs_regeneration=context_needs_regeneration,
+    )
 
 
 def write_workspace(
