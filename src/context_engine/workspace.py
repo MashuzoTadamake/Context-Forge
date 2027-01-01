@@ -12,7 +12,7 @@ from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
 from .dependencies import SourceError, analyze_dependencies, hash_bytes, read_repository_file
-from .models import FileRecord, MarkdownHeading
+from .models import DependencyEdge, FileRecord, MarkdownHeading
 from .resolve import estimate_tokens
 
 
@@ -35,6 +35,10 @@ _CONVENTION_DOCUMENTS = {
 }
 _CONVENTION_HEADINGS = {
     "code style", "coding standards", "contributing", "style guide",
+}
+_ROOT_DOCUMENTS = {
+    "authors", "changelog", "changes", "code-of-conduct", "copying", "governance",
+    "index", "license", "licence", "notice", "security", "support", "third-party-notices",
 }
 _TEST_COMMAND = re.compile(
     r"(?:(?:uv|poetry|pipenv) run )?"
@@ -301,9 +305,109 @@ def render_context(
 
 
 def plan_workspace(files: Sequence[FileRecord]) -> str:
-    """Return a Markdown folder preview with reasons and affected references."""
-    # TODO: Propose a tree with current and suggested paths without moving files.
-    raise NotImplementedError
+    """Preview clear documentation and test groupings from the inventory only."""
+    analysis = analyze_repository(files)
+    directory_roles = dict(analysis.directory_roles)
+    occupied = {record.path for record in files} | set(directory_roles)
+    documentation = set(analysis.documentation)
+    instructions = {path for path, section in analysis.convention_sources if section is None}
+    loose_docs = [
+        path for path in analysis.documentation
+        if path not in analysis.readmes and path not in instructions
+        and path.stem.lower().replace("_", "-") not in _ROOT_DOCUMENTS
+    ]
+    loose_tests = [path for path in analysis.tests if path.stem.lower() != "conftest"]
+
+    references: dict[Path, list[DependencyEdge]] = defaultdict(list)
+    for edge in analyze_dependencies(files, ()):
+        if edge.target_path is not None and edge.target_path != edge.source_path:
+            references[edge.source_path].append(edge)
+            references[edge.target_path].append(edge)
+
+    moves: dict[Path, tuple[Path, str]] = {}
+    for paths, area_names, role in (
+        (loose_docs, ("docs", "doc"), "documentation"),
+        (loose_tests, ("tests", "test"), "tests"),
+    ):
+        areas: dict[Path, set[Path]] = defaultdict(set)
+        for directory in directory_roles:
+            if directory.name.lower() in area_names:
+                areas[directory.parent].add(directory)
+        root_count = sum(not path.parent.parts for path in paths)
+        for path in paths:
+            if any(part.lower() in area_names for part in path.parts[:-1]):
+                continue
+            existing = areas[path.parent]
+            related_directories = set()
+            if role == "documentation":
+                for edge in references[path]:
+                    other = edge.target_path if edge.source_path == path else edge.source_path
+                    if (
+                        edge.kind == "link"
+                        and other is not None
+                        and other in documentation
+                        and any(other.is_relative_to(directory) for directory in existing)
+                    ):
+                        related_directories.add(other.parent)
+
+            if len(related_directories) == 1:
+                directory = next(iter(related_directories))
+                reason = "Group this document with related pages connected by indexed links."
+            elif len(existing) == 1:
+                directory = next(iter(existing))
+                reason = f"Group loose {role} in the existing {_paths((directory,))} directory."
+            elif not existing and not path.parent.parts and root_count >= 2:
+                directory = Path(area_names[0])
+                if directory in occupied:
+                    continue
+                reason = f"Group loose root-level {role} in one dedicated directory."
+            else:
+                continue
+
+            destination = directory / path.name
+            if destination not in occupied:
+                moves[path] = (destination, reason)
+                occupied.add(destination)
+
+    lines = ["# Folder plan", "", "## Current organization", ""]
+    if files:
+        python_count = len(files) - len(analysis.documentation)
+        lines.append(
+            f"Inventory: {python_count} Python files ({len(analysis.tests)} in test locations)"
+            f" and {len(analysis.documentation)} Markdown files."
+        )
+        for path, role in analysis.directory_roles:
+            if len(path.parts) == 1:
+                lines.append(f"- {_paths((path,))}: {role}.")
+    else:
+        lines.append("No Python or Markdown files in the inventory.")
+
+    lines.extend(("", "## Recommended directory structure", ""))
+    if not moves:
+        lines.append("Keep the current layout. No clear improvement was found in the inventory.")
+        return "\n".join(lines) + "\n"
+
+    destinations: dict[Path, list[Path]] = defaultdict(list)
+    for destination, _ in moves.values():
+        destinations[destination.parent].append(Path(destination.name))
+    for directory, names in sorted(destinations.items(), key=lambda item: item[0].as_posix()):
+        status = "existing" if directory in directory_roles else "new"
+        lines.append(f"- {_code(directory.as_posix() + '/')} ({status})")
+        for name in sorted(names, key=Path.as_posix):
+            lines.append(f"  - {_paths((name,))}")
+
+    lines.extend(("", "## Proposed changes and affected references", ""))
+    for path, (destination, reason) in sorted(moves.items(), key=lambda item: item[0].as_posix()):
+        lines.append(f"- {_paths((path,))} → {_paths((destination,))}. {reason}")
+        affected = set()
+        for edge in references[path]:
+            kind = "Python import" if edge.kind == "import" else "Markdown link"
+            affected.add(
+                f"  - {kind} {_code(edge.reference)} in {_paths((edge.source_path,))}."
+            )
+        lines.extend(sorted(affected) or ["  - No resolved imports or Markdown links found."])
+    lines.extend(("", "Reference impact is based on resolved imports and Markdown links in the inventory."))
+    return "\n".join(lines) + "\n"
 
 
 def write_workspace(
