@@ -1,13 +1,17 @@
 """Developer 1: context map, folder preview, and workspace manifest."""
 
+import json
+import os
 import re
+import stat
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path, PureWindowsPath
+from tempfile import TemporaryDirectory
 from textwrap import shorten
-from typing import Literal, TypedDict
+from typing import Literal, TypedDict, cast
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -538,6 +542,134 @@ def compare_manifests(
     )
 
 
+def _workspace_path(repo_root: Path, output_dir: Path) -> Path:
+    workspace = repo_root / output_dir
+    if (
+        ".." in output_dir.parts
+        or "\\" in output_dir.as_posix()
+        or PureWindowsPath(output_dir).drive
+        or not workspace.is_relative_to(repo_root)
+        or workspace == repo_root
+        or any(part.lower() == ".git" for part in workspace.relative_to(repo_root).parts)
+        or workspace.resolve() != workspace
+    ):
+        raise ValueError(f"unsafe workspace path: {output_dir}")
+    return workspace
+
+
+def _read_artifact(path: Path) -> bytes | None:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError(f"workspace artifact is not a regular file: {path}")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            return stream.read()
+    finally:
+        os.close(descriptor)
+
+
+def _owned_manifest(workspace: Path, data: bytes | None) -> WorkspaceManifest:
+    message = f"{workspace}: existing workspace has no recognized manifest; choose another path"
+    try:
+        manifest = json.loads(data) if data is not None else None
+    except ValueError as exc:
+        raise FileExistsError(message) from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("owner") != _WORKSPACE_OWNER
+        or type(manifest.get("schema_version")) is not int
+        or manifest["schema_version"] != _MANIFEST_SCHEMA_VERSION
+        or not isinstance(manifest.get("generator_version"), str)
+        or not isinstance(manifest.get("sources"), dict)
+        or not isinstance(manifest.get("settings"), dict)
+        or not isinstance(manifest.get("artifacts"), dict)
+    ):
+        raise FileExistsError(message)
+    artifacts = manifest["artifacts"]
+    if set(artifacts) != set(_ARTIFACT_NAMES) or any(
+        not isinstance(metadata, dict)
+        or not isinstance(metadata.get("sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", metadata["sha256"])
+        for metadata in artifacts.values()
+    ):
+        raise FileExistsError(message)
+    return cast(WorkspaceManifest, manifest)
+
+
+def _write_owned_workspace(
+    workspace: Path,
+    repo_root: Path,
+    files: Sequence[FileRecord],
+    graph_text: str,
+    conventions: Sequence[str],
+) -> None:
+    manifest_name = "manifest.json"
+    names = (*_ARTIFACT_NAMES, manifest_name)
+    relative = workspace.relative_to(repo_root)
+    if any(record.path.parent == relative and record.path.name in names for record in files):
+        raise ValueError(f"{workspace}: a workspace artifact is also an inventoried source")
+
+    exists = workspace.exists()
+    if exists and not workspace.is_dir():
+        raise FileExistsError(f"{workspace}: workspace path is not a directory")
+    old_manifest = _read_artifact(workspace / manifest_name) if exists else None
+    previous = _owned_manifest(workspace, old_manifest) if exists else None
+    existing = {
+        name: _read_artifact(workspace / name) if exists else None for name in _ARTIFACT_NAMES
+    }
+    manifest = build_manifest(files, conventions=conventions)
+    rebuild = compare_manifests(previous, manifest).context_needs_regeneration
+    old_hashes = {
+        name: hash_bytes(data) for name, data in existing.items() if data is not None
+    }
+    owned_hashes = previous["artifacts"] if previous is not None else {}
+
+    payloads = {"workspace.og": graph_text.encode("utf-8")}
+    for name in ("context.md", "folder-plan.md"):
+        data = existing[name]
+        if not rebuild and data is not None and old_hashes[name] == owned_hashes[name]["sha256"]:
+            payloads[name] = data
+        elif name == "context.md":
+            payloads[name] = render_context(repo_root, files, conventions=conventions).encode("utf-8")
+        else:
+            payloads[name] = plan_workspace(files).encode("utf-8")
+
+    for name, payload in payloads.items():
+        if name in old_hashes and existing[name] != payload and (
+            old_hashes[name] != owned_hashes[name]["sha256"]
+        ):
+            raise FileExistsError(f"{workspace / name}: modified since it was generated")
+        manifest["artifacts"][name]["sha256"] = hash_bytes(payload)
+    payloads[manifest_name] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    existing[manifest_name] = old_manifest
+    changed = [name for name in names if existing[name] != payloads[name]]
+    if not changed:
+        return
+
+    _workspace_path(repo_root, relative)
+    workspace.parent.mkdir(parents=True, exist_ok=True)
+    staging_parent = workspace if exists else workspace.parent
+    with TemporaryDirectory(prefix=".context-engine-", dir=staging_parent) as temp:
+        staged = Path(temp) / "artifacts"
+        staged.mkdir()
+        for name in changed:
+            (staged / name).write_bytes(payloads[name])
+        _workspace_path(repo_root, relative)
+        if exists:
+            for name in names:
+                if _read_artifact(workspace / name) != existing[name]:
+                    raise FileExistsError(f"{workspace / name}: changed during generation")
+            for name in changed:
+                (staged / name).replace(workspace / name)
+        else:
+            if workspace.exists() or workspace.is_symlink():
+                raise FileExistsError(f"{workspace}: workspace path appeared during generation")
+            staged.rename(workspace)
+
+
 def write_workspace(
     repo_root: Path,
     files: Sequence[FileRecord],
@@ -546,6 +678,16 @@ def write_workspace(
     output_dir: Path = Path(".agent-context"),
     conventions: Sequence[str] = (),
 ) -> Path:
-    """Write the four generated files and return the workspace directory."""
-    # TODO: Verify ownership, write the artifacts, and record paths, hashes, and version.
-    raise NotImplementedError
+    """Safely update generated artifacts and return their absolute directory."""
+    from fcntl import LOCK_EX, flock
+
+    root = repo_root.resolve(strict=True)
+    # Lock the repository directory so simultaneous builds cannot mix artifacts.
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        flock(descriptor, LOCK_EX)
+        workspace = _workspace_path(root, output_dir)
+        _write_owned_workspace(workspace, root, files, graph_text, conventions)
+        return workspace
+    finally:
+        os.close(descriptor)
